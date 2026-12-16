@@ -88,8 +88,6 @@ void fat32_create_new_instance(fat32_instance* instance_info){
 
     fat32_instance* current = instances;
 
-    u_mutex_init(&(current->instance_lock));
-
     if(current != nullptr){
         // find end of chain
         while(current->next != nullptr){
@@ -346,6 +344,8 @@ uos_result create_fat32_partition(partition_info partition, uobject_ref storage_
     return SUCCESS;
 }
 
+#define FAT32_MAX_CHAIN_LEN(cluster_size_in_bytes) ((size_t)(UINT32_MAX / cluster_size_in_bytes))
+
 #define FAT32_CLUSTER_FREE (0x00000000)
 #define FAT32_NEW_CLUSTER FAT32_CLUSTER_FREE
 #define FAT32_CLUSTER_RESERVED (0x00000001)
@@ -415,6 +415,10 @@ uint8_t fat32_calculate_lfn_chksum(char* sfn){
 
 // buffer should have 256 wchars
 size_t prepend_lfn(fat32_long_dir_entry* long_dir, wide_char_t* buffer,  size_t current_read_len){
+    if(!(current_read_len + 13 <= 255)){
+        return current_read_len;
+    }
+
     wide_char_t* tmp = kmalloc((256 + 1 + 13) * sizeof(wide_char_t)); // +13 for shift area
     memcpy(tmp + 13, buffer, current_read_len * sizeof(wide_char_t)); // shift to right
 
@@ -438,6 +442,10 @@ size_t put_in_lfn(fat32_long_dir_entry* long_dir, const wide_char_t* buffer, siz
         size_t write_start = 0;
         size_t write_len = (total_name_len - current_wrote_len) % 13;
         size_t wrote_len = 0;
+        // fill with 0xFF
+        memset(long_dir->LDIR_Name1, 0xFF, 5 * sizeof(wide_char_t));
+        memset(long_dir->LDIR_Name2, 0xFF, 6 * sizeof(wide_char_t));
+        memset(long_dir->LDIR_Name3, 0xFF, 2 * sizeof(wide_char_t));
         if(write_len >= 5){
             memcpy(long_dir->LDIR_Name1, buffer + write_start + 0, 5 * sizeof(wide_char_t));
             write_len -= 5;
@@ -567,12 +575,13 @@ uos_result fat32_check_name(const wide_char_t* name)
     return SUCCESS;
 }
 
-// NOTE: Buffer should be 11 bytes
+// NOTE: Buffer should be 12 bytes
 void generate_random_short_name(char* buf){
     static const char charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     for(uint8_t i = 0; i < 11; i++){
         buf[i] = charset[hardware_rng32() % 36];
     }
+    buf[11] = '\0';
 }
 
 // creates a virtual entry for root directory
@@ -639,6 +648,15 @@ fat32_cluster_chain fat32_get_chain(fat32_instance* inst, udevice_storage_functi
             result.chain_len++;
         }
 
+        if(result.chain_len > FAT32_MAX_CHAIN_LEN(lba_size * inst->bpb.sector_per_cluster)){
+            udbP("FAT ERROR: Cluster chain is larger than 4gb!");
+            kfree(cluster_table);
+            kfree(result.chain);
+            result.chain = nullptr;
+            result.chain_len = 0;
+            return result;
+        }
+
         // go to next
         if(FAT32_CHECK_IS_CLUSTER_ALLOCATED(cluster_table[cluster_entry_offset_in_lba])){
             current_cluster = cluster_table[cluster_entry_offset_in_lba];
@@ -651,186 +669,205 @@ fat32_cluster_chain fat32_get_chain(fat32_instance* inst, udevice_storage_functi
     return result;
 }
 
+typedef struct
+{
+    fat32_instance* inst;
+    udevice_storage_function_pointers* dev;
+    fat32_cluster_entry* buf;
+    uint64_t lba;      // FAT-relative sector index, UINT64_MAX = nothing loaded
+    uint64_t per_lba;  // FAT entries per sector
+    bool dirty;
+} fat32_fat_cache;
+
+static uos_result fat32_fat_cache_flush(fat32_fat_cache* c){
+    if(!c->dirty || c->lba == UINT64_MAX){
+        return SUCCESS;
+    }
+    if(c->dev->write(c->inst->fat1_first_lba + c->lba, 1, (uint8_t*)(c->buf)) == FAIL){
+        udbP("FAT ERROR: Failed to write FAT!");
+        return FAIL;
+    }
+    if(c->dev->write(c->inst->fat2_first_lba + c->lba, 1, (uint8_t*)(c->buf)) == FAIL){
+        udbP("FAT ERROR: Failed to write FAT2!");
+        return FAIL;
+    }
+    c->dirty = false;
+    return SUCCESS;
+}
+
+static uos_result fat32_fat_cache_select(fat32_fat_cache* c, uint64_t lba){
+    if(c->lba == lba){
+        return SUCCESS;
+    }
+    if(fat32_fat_cache_flush(c) != SUCCESS){
+        return FAIL;
+    }
+    c->lba = UINT64_MAX;
+    if(c->dev->read(c->inst->fat1_first_lba + lba, 1, (uint8_t*)(c->buf)) == FAIL){
+        udbP("FAT ERROR: Failed to read FAT!");
+        return FAIL;
+    }
+    c->lba = lba;
+    return SUCCESS;
+}
+
+static uos_result fat32_fat_cache_get(fat32_fat_cache* c, uint32_t cluster, uint32_t* value){
+    if(fat32_fat_cache_select(c, cluster / c->per_lba) != SUCCESS){
+        return FAIL;
+    }
+    *value = c->buf[cluster % c->per_lba] & 0x0FFFFFFF;
+    return SUCCESS;
+}
+
+static uos_result fat32_fat_cache_set(fat32_fat_cache* c, uint32_t cluster, uint32_t value){
+    if(fat32_fat_cache_select(c, cluster / c->per_lba) != SUCCESS){
+        return FAIL;
+    }
+    uint32_t* e = &(c->buf[cluster % c->per_lba]);
+    *e = (*e & 0xF0000000) | (value & 0x0FFFFFFF);
+    c->dirty = true;
+    return SUCCESS;
+}
+
 // NOTE: first_allocated_cluster can be nullptr
-uos_result fat32_allocate_clusters(fat32_instance* inst, udevice_storage_function_pointers* stor_device, uint32_t chain_end_cluster, uint32_t* first_allocated_cluster,  size_t new_cluster_allocation_count, bool zero_clusters){
+// Allocates new_cluster_allocation_count clusters.
+uos_result fat32_allocate_clusters(fat32_instance* inst, udevice_storage_function_pointers* stor_device, uint32_t chain_end_cluster, uint32_t* first_allocated_cluster, size_t new_cluster_allocation_count, bool zero_clusters){
     if(new_cluster_allocation_count == 0){
         udbP("FAT ERROR: 0 new allocation is not allowed!");
         return FAIL;
     }
-
-    fat32_cluster_entry* cluster_table = kmalloc(stor_device->get_lba_size()); // cluster entry table (or FAT)
-    uint64_t cluster_entry_per_lba = stor_device->get_lba_size() / sizeof(fat32_cluster_entry);
-    
-    uint32_t current_cluster = 0; // current read cluster in buffer (THIS IS CLUSTER NUMBER NOT THE SECTOR NUMBER)
-    if(inst->FSInfo.FSI_Nxt_Free != FAT32_FSINFO_UNKNOWN){
-        current_cluster = (inst->FSInfo.FSI_Nxt_Free / cluster_entry_per_lba) * cluster_entry_per_lba;
+    if(stor_device == nullptr){
+        udbP("FAT ERROR: Storage device is not valid!");
+        return FAIL;
     }
-    size_t found_free_cluster_count = 0;
-    bool hinted_cluster_is_used = false;
+
+    uos_result result = FAIL;
+
+    const uint64_t lba_size = stor_device->get_lba_size();
+    const uint32_t spc = inst->bpb.sector_per_cluster;
+    const uint32_t cluster_limit = inst->data_cluster_count + 2;
+
+    if(new_cluster_allocation_count > inst->data_cluster_count){
+        udbP("FAT ERROR: No free cluster left in volume!");
+        return FAIL;
+    }
+
+    const bool extend_chain = FAT32_CHECK_IS_CLUSTER_ALLOCATED(chain_end_cluster);
+    if(extend_chain && chain_end_cluster >= cluster_limit){
+        udbP("FAT ERROR: Chain end cluster is out of volume!");
+        return FAIL;
+    }
+
+    fat32_fat_cache cache;
+    cache.inst = inst;
+    cache.dev = stor_device;
+    cache.lba = UINT64_MAX;
+    cache.per_lba = lba_size / sizeof(fat32_cluster_entry);
+    cache.dirty = false;
+    cache.buf = kmalloc(lba_size);
+
     uint32_t* free_clusters = kmalloc(new_cluster_allocation_count * sizeof(uint32_t));
-    new_cluster_allocation_count++; // last one is for capturing last free
-    while (found_free_cluster_count < new_cluster_allocation_count)
-    {
-        // read cluster entry
-        // calculate which lba it is in fat & read
-        if(stor_device->read(inst->fat1_first_lba + (current_cluster / cluster_entry_per_lba), 1, (uint8_t*)(cluster_table)) == FAIL){
-            udbP("FAT ERROR: Failed to read FAT!");
-            kfree(cluster_table);
-            kfree(free_clusters);
-            return FAIL;
-        }
-
-        // find free clusters to add to chain
-        for(size_t i = 0; i < cluster_entry_per_lba; i++){
-            if(cluster_table[i] == FAT32_CLUSTER_FREE){
-                if(found_free_cluster_count + 1  == new_cluster_allocation_count){
-                    // catch last one write it to fsinfo
-                    if(((current_cluster) + i) < inst->FSInfo.FSI_Nxt_Free || hinted_cluster_is_used){
-                        inst->FSInfo.FSI_Nxt_Free = (current_cluster) + i;
-                        if(inst->FSInfo.FSI_Free_Count != FAT32_FSINFO_UNKNOWN){
-                            inst->FSInfo.FSI_Free_Count -= new_cluster_allocation_count - 1; // last captured free is not allocated so subtract it
-                        }
-                        // write back to storage
-                        if(stor_device->write(inst->partition.start_lba + inst->bpb.BPB_FSInfo, 1, (uint8_t*)&(inst->FSInfo)) == FAIL){
-                            udbP("FAT ERROR: Failed to writeback FSInfo header!");
-                            kfree(cluster_table);
-                            kfree(free_clusters);
-                            return FAIL;
-                        }
-                    }
-                    found_free_cluster_count++;
-
-                    // free clusters found
-                    new_cluster_allocation_count--; // release captured last free
-                    break; // now go to allocation
-
-                }else{
-                    free_clusters[found_free_cluster_count] = (current_cluster) + i;
-                    if(free_clusters[found_free_cluster_count] == inst->FSInfo.FSI_Nxt_Free){
-                        hinted_cluster_is_used = true;
-                    }
-                    found_free_cluster_count++;
-                }
-            }
-        }
-
-        if(found_free_cluster_count >= new_cluster_allocation_count){
-            break; // go to allocation
-        }
-
-        // go next table
-        current_cluster += cluster_entry_per_lba;
-        if(current_cluster >= inst->data_cluster_count + 2){
-            udbP("FAT ERROR: No free cluster left in volume!");
-            kfree(cluster_table);
-            kfree(free_clusters);
-            return FAIL;
-        }
-    }
-
     uint8_t* zeroed_cluster = nullptr;
+    uint32_t value = 0;
+
+    // when extending, the given cluster must really be the end of its chain
+    if(extend_chain){
+        if(fat32_fat_cache_get(&cache, chain_end_cluster, &value) != SUCCESS){
+            goto done;
+        }
+        if(!FAT32_CHECK_IS_CLUSTER_END(value)){
+            udbP("FAT ERROR: Given cluster is not the end of a chain!");
+            goto done;
+        }
+    }
+
+    {
+        uint32_t start = 2;
+        if(inst->FSInfo.FSI_Nxt_Free >= 2 && inst->FSInfo.FSI_Nxt_Free < cluster_limit){
+            start = inst->FSInfo.FSI_Nxt_Free;
+        }
+
+        uint32_t current = start;
+        size_t found = 0;
+        for(uint64_t scanned = 0; scanned < inst->data_cluster_count && found < new_cluster_allocation_count; scanned++){
+            if(fat32_fat_cache_get(&cache, current, &value) != SUCCESS){
+                goto done;
+            }
+            if(value == FAT32_CLUSTER_FREE){
+                free_clusters[found++] = current;
+            }
+            current++;
+            if(current >= cluster_limit){
+                current = 2; // wrap around
+            }
+        }
+
+        if(found < new_cluster_allocation_count){
+            udbP("FAT ERROR: No free cluster left in volume!");
+            goto done;
+        }
+    }
+
     if(zero_clusters){
-        zeroed_cluster = kmalloc(stor_device->get_lba_size() * inst->bpb.sector_per_cluster);
-        memset(zeroed_cluster, 0x0, stor_device->get_lba_size() * inst->bpb.sector_per_cluster);
+        zeroed_cluster = kmalloc(lba_size * spc);
+        memset(zeroed_cluster, 0x0, lba_size * spc);
+        for(size_t i = 0; i < new_cluster_allocation_count; i++){
+            if(stor_device->write(inst->data_first_lba + ((uint64_t)(free_clusters[i] - 2) * spc), spc, zeroed_cluster) == FAIL){
+                udbP("FAT ERROR: Failed to zero cluster!");
+                goto done;
+            }
+        }
     }
 
-    // allocation
-    uint32_t last_set_chain_member = chain_end_cluster;
-    if(!FAT32_CHECK_IS_CLUSTER_ALLOCATED(last_set_chain_member)){
-        last_set_chain_member = free_clusters[0];
-    }
-    uint32_t first_clus = last_set_chain_member;
     for(size_t i = 0; i < new_cluster_allocation_count; i++){
-        if(last_set_chain_member / cluster_entry_per_lba != current_cluster / cluster_entry_per_lba){
-            // current sector is not correct
-            // write back current sector
-            if(stor_device->write(inst->fat1_first_lba + (current_cluster / cluster_entry_per_lba), 1, (uint8_t*)(cluster_table)) == FAIL){
-                udbP("FAT ERROR: Failed to writeback FAT!");
-                kfree(cluster_table);
-                kfree(free_clusters);
-                if(zeroed_cluster != nullptr){
-                    kfree(zeroed_cluster);
-                }
-                return FAIL;
-            }
-            if(stor_device->write(inst->fat2_first_lba + (current_cluster / cluster_entry_per_lba), 1, (uint8_t*)(cluster_table)) == FAIL){
-                udbP("FAT ERROR: Failed to writeback FAT2!");
-                kfree(cluster_table);
-                kfree(free_clusters);
-                if(zeroed_cluster != nullptr){
-                    kfree(zeroed_cluster);
-                }
-                return FAIL;
-            }
-            // read correct sector
-            current_cluster = last_set_chain_member;
-            if(stor_device->read(inst->fat1_first_lba + (current_cluster / cluster_entry_per_lba), 1, (uint8_t*)(cluster_table)) == FAIL){
-                udbP("FAT ERROR: Failed to read FAT!");
-                kfree(cluster_table);
-                kfree(free_clusters);
-                if(zeroed_cluster != nullptr){
-                    kfree(zeroed_cluster);
-                }
-                return FAIL;
-            }
+        uint32_t next = (i + 1 < new_cluster_allocation_count) ? free_clusters[i + 1] : FAT32_CLUSTER_CHAIN_END_MAX;
+        if(fat32_fat_cache_set(&cache, free_clusters[i], next) != SUCCESS){
+            goto done;
         }
-        
-        // zero clusters if required
-        if(zero_clusters){
-            if(stor_device->write(inst->data_first_lba + ((last_set_chain_member - 2) * inst->bpb.sector_per_cluster), inst->bpb.sector_per_cluster, (uint8_t*)(zeroed_cluster)) == FAIL){
-                udbP("FAT ERROR: Failed to write directory cluster!");
-                if(uobject_close_object(inst->storage_device) == FAIL){
-                    udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
-                }
-                kfree(cluster_table);
-                kfree(free_clusters);
-                if(zeroed_cluster != nullptr){
-                    kfree(zeroed_cluster);
-                }
-                return FAIL;
-            }
-        }
+    }
+    if(fat32_fat_cache_flush(&cache) != SUCCESS){
+        goto done;
+    }
 
-        if(i + 1 != new_cluster_allocation_count){
-            // not the last cluster
-            cluster_table[last_set_chain_member % cluster_entry_per_lba] = free_clusters[i]; // give next
-            last_set_chain_member = free_clusters[i];
+    if(extend_chain){
+        if(fat32_fat_cache_set(&cache, chain_end_cluster, free_clusters[0]) != SUCCESS){
+            goto done;
+        }
+        if(fat32_fat_cache_flush(&cache) != SUCCESS){
+            goto done;
+        }
+    }
+
+    if(inst->FSInfo.FSI_Free_Count != FAT32_FSINFO_UNKNOWN){
+        if(inst->FSInfo.FSI_Free_Count >= new_cluster_allocation_count){
+            inst->FSInfo.FSI_Free_Count -= (uint32_t)new_cluster_allocation_count;
         }else{
-            // last cluster
-            cluster_table[last_set_chain_member % cluster_entry_per_lba] = FAT32_CLUSTER_CHAIN_END_MIN; // end
+            inst->FSInfo.FSI_Free_Count = FAT32_FSINFO_UNKNOWN;
         }
-
+    }
+    {
+        uint32_t next_hint = free_clusters[new_cluster_allocation_count - 1] + 1;
+        if(next_hint >= cluster_limit){
+            next_hint = 2;
+        }
+        inst->FSInfo.FSI_Nxt_Free = next_hint;
+    }
+    if(stor_device->write(inst->partition.start_lba + inst->bpb.BPB_FSInfo, 1, (uint8_t*)&(inst->FSInfo)) == FAIL){
+        udbP("FAT WARNING: Failed to writeback FSInfo header!");
     }
 
-    // write back last current sector
-    if(stor_device->write(inst->fat1_first_lba + (current_cluster / cluster_entry_per_lba), 1, (uint8_t*)(cluster_table)) == FAIL){
-        udbP("FAT ERROR: Failed to writeback FAT!");
-        kfree(cluster_table);
-        kfree(free_clusters);
-        if(zeroed_cluster != nullptr){
-            kfree(zeroed_cluster);
-        }
-        return FAIL;
+    if(first_allocated_cluster != nullptr){
+        *first_allocated_cluster = free_clusters[0];
     }
-    if(stor_device->write(inst->fat2_first_lba + (current_cluster / cluster_entry_per_lba), 1, (uint8_t*)(cluster_table)) == FAIL){
-        udbP("FAT ERROR: Failed to writeback FAT2!");
-        kfree(cluster_table);
-        kfree(free_clusters);
-        if(zeroed_cluster != nullptr){
-            kfree(zeroed_cluster);
-        }
-        return FAIL;
-    }
+    result = SUCCESS;
 
-    kfree(cluster_table);
+done:
+    kfree(cache.buf);
     kfree(free_clusters);
     if(zeroed_cluster != nullptr){
         kfree(zeroed_cluster);
     }
-    if(first_allocated_cluster != nullptr){
-        *first_allocated_cluster = first_clus;
-    }
-    return SUCCESS; // nothing failed
+    return result;
 }
 
 // frees clusters
@@ -839,11 +876,7 @@ uos_result fat32_free_clusters(fat32_instance* inst, udevice_storage_function_po
     // find chain members
     fat32_cluster_chain ch = {};
 
-    if(middle_free){
-        ch = fat32_get_chain(inst, stor_device, chain_start_cluster - 1);
-    }else{
-        ch = fat32_get_chain(inst, stor_device, chain_start_cluster);
-    }
+    ch = fat32_get_chain(inst, stor_device, chain_start_cluster);
     
     if(ch.chain == nullptr || ch.chain_len == 0){
         udbP("FAT ERROR: Start chain is not valid!");
@@ -996,6 +1029,8 @@ fat32_entry_result fat32_find_entry(fat32_instance* inst, fat32_dir_entry* paren
     uint8_t current_lfn_chksum = 0;
     uint8_t expected_lfn_id = 0;
 
+    uint32_t dir_cluster_ordinal = 0; 
+
     // dir search
     while(true){
         uint32_t cluster_entry_offset_in_lba = current_cluster % cluster_entry_per_lba;
@@ -1025,7 +1060,7 @@ fat32_entry_result fat32_find_entry(fat32_instance* inst, fat32_dir_entry* paren
             kfree(current_lfn_name);
             return result;
         }
-            
+        
         for(uint32_t i = 0; i < dir_entry_count_per_cluster; i++){
             if(current_table[i].DIR_Name[0] == FAT32_DIR_ENTRY_FREE_START){
                 // no any entries available further
@@ -1082,7 +1117,7 @@ fat32_entry_result fat32_find_entry(fat32_instance* inst, fat32_dir_entry* paren
                                 // found!
                                 memcpy(&(result.entry), &(current_table[i]), sizeof(fat32_dir_entry));
                                 memcpy(result.wide_name, current_lfn_name, 256 * sizeof(wide_char_t));
-                                result.index_in_dir_list = i;
+                                result.index_in_dir_list = dir_cluster_ordinal * dir_entry_count_per_cluster + i;
                                 result.sfn_match = !strcmp(current_name, sfn_name); // for knowing what is conflicting
                                 if(uobject_close_object(inst->storage_device) == FAIL){
                                     udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
@@ -1121,7 +1156,7 @@ fat32_entry_result fat32_find_entry(fat32_instance* inst, fat32_dir_entry* paren
                             // found!
                             memcpy(&(result.entry), &(current_table[i]), sizeof(fat32_dir_entry));
                             char_to_utf16_buf(current_name, result.wide_name);
-                            result.index_in_dir_list = i;
+                            result.index_in_dir_list = dir_cluster_ordinal * dir_entry_count_per_cluster + i;
                             result.sfn_match = !strcmp(current_name, sfn_name); // for knowing what is conflicting
                             if(uobject_close_object(inst->storage_device) == FAIL){
                                 udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
@@ -1146,6 +1181,7 @@ fat32_entry_result fat32_find_entry(fat32_instance* inst, fat32_dir_entry* paren
         // not found go to next dir entry cluster
         if(FAT32_CHECK_IS_CLUSTER_ALLOCATED(cluster_table[cluster_entry_offset_in_lba])){
             current_cluster = cluster_table[cluster_entry_offset_in_lba];
+            dir_cluster_ordinal++;
         }else{
             break; // no any more cluster left
         }
@@ -1180,7 +1216,7 @@ uos_result fat32_update_entry(fat32_instance* inst, fat32_dir_entry* parent, siz
     uint64_t lba_size = stor_device->get_lba_size();
     uint64_t dir_entry_count_per_cluster = (lba_size * inst->bpb.sector_per_cluster) / sizeof(fat32_dir_entry);
 
-    uint32_t dir_clus_start = (uint32_t)(parent->DIR_FstClusLO) || ((uint32_t)parent->DIR_FstClusHI << 16);
+    uint32_t dir_clus_start = (uint32_t)(parent->DIR_FstClusLO) | ((uint32_t)parent->DIR_FstClusHI << 16);
     fat32_cluster_chain ch = fat32_get_chain(inst, stor_device, dir_clus_start);
 
     if(ch.chain == nullptr){
@@ -1271,6 +1307,7 @@ uos_result fat32_delete_entry(fat32_instance* inst, fat32_dir_entry* parent, siz
             udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
         }
         kfree(current_table);
+        kfree(ch.chain);
         return FAIL;
     }
 
@@ -1291,6 +1328,7 @@ uos_result fat32_delete_entry(fat32_instance* inst, fat32_dir_entry* parent, siz
             udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
         }
         kfree(current_table);
+        kfree(ch.chain);
         return FAIL;
     }
 
@@ -1303,7 +1341,7 @@ uos_result fat32_delete_entry(fat32_instance* inst, fat32_dir_entry* parent, siz
     while(current_entry_idx >= 0)
     {
         uint64_t required_dir_table_cluster_index = current_entry_idx / dir_entry_count_per_cluster;
-        if(required_dir_table_cluster_index > ch.chain_len){
+        if(required_dir_table_cluster_index >= ch.chain_len){
             break; // no any more entry left
         }
         if(required_dir_table_cluster_index != current_dir_table_cluster_idx){
@@ -1435,26 +1473,20 @@ uint32_t fat32_find_continious_free_entries(fat32_instance* inst, fat32_dir_entr
                     continuous_free_cluster_count++;
                 }
             }else if(current_table[i].DIR_Name[0] == FAT32_DIR_ENTRY_FREE_START){
-                if(dir_entry_count_per_cluster - i >= len){
-                    if(continuous_free_cluster_count){
-                        if(uobject_close_object(inst->storage_device) == FAIL){
-                            udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
-                        }
-                        kfree(cluster_table);
-                        kfree(current_table);
-                        return free_start; // use already found free start if available
-                    }else{
-                        if(uobject_close_object(inst->storage_device) == FAIL){
-                            udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
-                        }
-                        kfree(cluster_table);
-                        kfree(current_table);
-                        return (checked_cluster_count * dir_entry_count_per_cluster) + i; // enough space available
-                    }
-                }else{
-                    continuous_free_cluster_count += dir_entry_count_per_cluster - i;
-                    break;
+                if(continuous_free_cluster_count == 0){
+                    free_start = (checked_cluster_count * dir_entry_count_per_cluster) + i;
                 }
+                uint64_t rest = dir_entry_count_per_cluster - i;
+                if(continuous_free_cluster_count + rest >= len){
+                    if(uobject_close_object(inst->storage_device) == FAIL){
+                        udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
+                    }
+                    kfree(cluster_table);
+                    kfree(current_table);
+                    return free_start;
+                }
+                continuous_free_cluster_count += rest;
+                break;
             }else{
                 free_start = UINT32_MAX;
                 continuous_free_cluster_count = 0;
@@ -1536,9 +1568,9 @@ uint32_t fat32_find_continious_free_entries(fat32_instance* inst, fat32_dir_entr
 // empty sfn tries to find a suitable random sfn name
 uos_result fat32_create_dir_entry(fat32_instance* inst, fat32_entry_result parent_entry, const wide_char_t* entry_name, char* sfn_name, uint8_t attrbs, uint32_t assigned_cluster, uint32_t file_size){
 
-    char random_sfn_name[11];
+    char random_sfn_name[12];
     bool use_random_sfn = false;
-    if(*sfn_name == '\0' || sfn_name == nullptr){
+    if(sfn_name == nullptr || *sfn_name == '\0'){
         generate_random_short_name(random_sfn_name);
         sfn_name = random_sfn_name;
         use_random_sfn = true;
@@ -1575,7 +1607,7 @@ uos_result fat32_create_dir_entry(fat32_instance* inst, fat32_entry_result paren
     }
 
     uint32_t name_len = wstrlen(entry_name, 256);
-    uint32_t required_lfn_entry_count = (name_len + 12) / 13;
+    uint32_t required_lfn_entry_count = (name_len + 1 + 12) / 13;
 
     uint32_t entry_start = fat32_find_continious_free_entries(inst, parent_entry.entry, required_lfn_entry_count + 1);
     if(entry_start == UINT32_MAX){
@@ -1805,13 +1837,6 @@ u_fs_file_info fat32_read_info(u_fs_interface* interface, const wide_char_t* pat
             for(uint32_t i = 0; i < dir_entry_count_per_cluster; i++){
                 if(current_table[i].DIR_Name[0] == FAT32_DIR_ENTRY_FREE_START){
                     // no any entries available further
-                    if(uobject_close_object(inst->storage_device) == FAIL){
-                        udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
-                    }
-                    kfree(cluster_table);
-                    kfree(current_table);
-                    kfree(current_lfn_name);
-
                     // RETURN RESULT
                     search_completed = true;
                     break;
@@ -2325,6 +2350,7 @@ uos_result fat32_delete(u_fs_interface* interface, const wide_char_t* path){
     uint64_t up_dir_count = w_parse_read_count(path, '/');
 
     wide_char_t read_part[256];
+    bool resolved_any = false;
     for(size_t i = 0; i < up_dir_count; i++){
         w_parse_read(read_part, path, '/', i);
 
@@ -2337,14 +2363,20 @@ uos_result fat32_delete(u_fs_interface* interface, const wide_char_t* path){
                 udbP("FAT ERROR: File not found!");
                 return FAIL;
             }
+            resolved_any = true;
         }
+    }
+
+    if(!resolved_any){
+        udbP("FAT ERROR: Can not delete root!");
+        return FAIL;
     }
 
     fat32_dir_entry parent = {};
     memcpy(&parent, &(parent_entry.entry), sizeof(fat32_dir_entry));
 
     // check is it directory
-    if(deleting_entry.entry.DIR_Attr == FAT32_ATTR_DIRECTORY_BIT){
+    if(deleting_entry.entry.DIR_Attr & FAT32_ATTR_DIRECTORY_BIT){
         // check is it empty
         u_fs_file_info del_dir_info = fat32_read_info(interface, path);
 
@@ -2487,15 +2519,18 @@ uos_result fat32_copy(u_fs_interface* interface, const wide_char_t* src_path, co
         }
         if(fat32_read(interface, src_path, copied_size, copy_len, buf) != SUCCESS){
                 udbP("FAT ERROR: Failed to copy! H0");
+                kfree(buf);
                 return FAIL;
         }
-        if(fat32_write(interface, src_path, copied_size, copy_len, buf) != SUCCESS){
+        if(fat32_write(interface, dst_path, copied_size, copy_len, buf) != SUCCESS){
                 udbP("FAT ERROR: Failed to copy! H0");
+                kfree(buf);
                 return FAIL;
         }
         copied_size += copy_len;
     }
 
+    kfree(buf);
     return SUCCESS;
 }
 
@@ -2566,10 +2601,10 @@ uos_result fat32_move(u_fs_interface* interface, const wide_char_t* src_path, co
         if(dst_dir_read_part[0] == '\0'){
             continue; // empty skip
         }else{
-            parent_entry = dst_dir_entry;
             dst_dir_entry = fat32_find_entry(inst, &(dst_dir_entry.entry), dst_dir_read_part, "");
+            parent_entry = dst_dir_entry;
             if(dst_dir_entry.entry.DIR_Name[0] == FAT32_DIR_ENTRY_FREE){
-                udbP("FAT ERROR: Source entry not found!");
+                udbP("FAT ERROR: Destinition entry not found!");
                 kfree(sep_dst_path.file_name);
                 kfree(sep_dst_path.path);
                 return FAIL;
@@ -2579,7 +2614,7 @@ uos_result fat32_move(u_fs_interface* interface, const wide_char_t* src_path, co
     fat32_dir_entry dst_dir_parent = {};
     memcpy(&dst_dir_parent, &(parent_entry.entry), sizeof(fat32_dir_entry));
 
-    uint32_t cluster = ((uint32_t)src_entry.entry.DIR_FstClusLO & 0xFFFF) || (((uint32_t)src_entry.entry.DIR_FstClusHI >> 16) & 0xFFFF);
+    uint32_t cluster = (uint32_t)src_entry.entry.DIR_FstClusLO | ((uint32_t)src_entry.entry.DIR_FstClusHI << 16); 
     if(fat32_create_dir_entry(inst, parent_entry, sep_dst_path.file_name, "", src_entry.entry.DIR_Attr, cluster, src_entry.entry.DIR_FileSize) != SUCCESS){
         udbP("FAT ERROR: Failed to move! H0");
         kfree(sep_dst_path.file_name);
@@ -2620,6 +2655,8 @@ uos_result fat32_resize_file(u_fs_interface* interface, const wide_char_t* file_
 
     uint64_t up_dir_count = w_parse_read_count(file_path, '/');
 
+    fat32_dir_entry parent = {};
+
     wide_char_t read_part[256];
     for(size_t i = 0; i < up_dir_count; i++){
         w_parse_read(read_part, file_path, '/', i);
@@ -2627,6 +2664,7 @@ uos_result fat32_resize_file(u_fs_interface* interface, const wide_char_t* file_
         if(read_part[0] == '\0'){
             continue; // empty skip
         }else{
+            memcpy(&parent, &(file_entry.entry), sizeof(fat32_dir_entry));
             file_entry = fat32_find_entry(inst, &(file_entry.entry), read_part, "");
             if(file_entry.entry.DIR_Name[0] == FAT32_DIR_ENTRY_FREE){
                 udbP("FAT ERROR: File not found!");
@@ -2634,9 +2672,6 @@ uos_result fat32_resize_file(u_fs_interface* interface, const wide_char_t* file_
             }
         }
     }
-
-    fat32_dir_entry parent = {};
-    memcpy(&parent, &(file_entry.entry), sizeof(fat32_dir_entry));
 
     if(file_entry.entry.DIR_Attr & FAT32_ATTR_DIRECTORY_BIT){
         udbP("FAT ERROR: Can not resize a directory!");
@@ -2717,6 +2752,7 @@ uos_result fat32_resize_file(u_fs_interface* interface, const wide_char_t* file_
         // shrink file
         if(required_cluster_count == 0){
             // free all
+            fat32_free_clusters(inst, stor_device, file_data_cluster_chain_start, false);
             if(uobject_close_object(inst->storage_device) == FAIL){
                 udbP("FAT STORAGE DEVICE ERROR: Failed to close storage device!");
             }
@@ -2928,7 +2964,7 @@ uos_result fat32_write(u_fs_interface* interface, const wide_char_t* file_path, 
 
         if((write_offset > info.file_size) || (write_len > (info.file_size - write_offset))){
             // resize file
-            if(resize_file(file_path, (write_offset + write_len)) != SUCCESS){
+            if(fat32_resize_file(interface, file_path, (write_offset + write_len)) != SUCCESS){
                 udbP("FAT ERROR: Can not resize the file!");
                 return FAIL;
             }
@@ -3126,6 +3162,7 @@ uos_result mount_fat32_partition(partition_info partition, uobject_ref storage_d
     inst.fat2_first_lba = inst.fat1_first_lba + inst.bpb.BPB_FATSz32;
     inst.data_first_lba = inst.fat2_first_lba + inst.bpb.BPB_FATSz32;
     inst.data_cluster_count = (inst.bpb.TotSec32 - inst.bpb.reserved_sector_count - (inst.bpb.BPB_FATSz32 * inst.bpb.number_of_fats)) / inst.bpb.sector_per_cluster;
+    u_mutex_init(&(inst.instance_lock));
 
     fat32_create_new_instance(&inst);
 
