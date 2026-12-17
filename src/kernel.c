@@ -2,6 +2,8 @@
 uOS Kernel Version: U26Q3-AArch64-Urik4
 */
 
+#include <uConfig.h>
+
 #include <u_kernel/drivers/gpio/u_gpio.h> // basic gpio
 #include <u_kernel/drivers/uart/u_uart.h>
 
@@ -28,6 +30,8 @@ uOS Kernel Version: U26Q3-AArch64-Urik4
 
 #include <u_kernel/uFX/u_uFX.h>
 
+#include <u_kernel/util/ymodem/ymodem.h>
+
 u64 elapsedMS;
 time_point start, end;
 size_t freeBytes;
@@ -52,13 +56,203 @@ void t2()
 	}
 }
 
-// unused here
-extern void el1_sync_handler();
-extern void irq_vector_entry();
+#ifdef CONFIG_UBOOT_PI4
+
+void UBOOT_Term_lis(const char* dir_path){
+	_vfs_debug_list_under_dir_(dir_path);
+}
+
+void UBOOT_Term_lisp(const wide_char_t* dir_path){
+	wide_char_t** names = nullptr;
+	size_t name_count = 0;
+	if(get_dir_childs(dir_path, &names, &name_count) != SUCCESS){
+		uart_print("lisp: failed to list \"");
+		uart_print_w(dir_path);
+		uart_print("\"\n");
+	}else{
+		uart_print("\"");
+		uart_print_w(dir_path);
+		uart_print("\" :");
+		for(size_t i = 0; i < name_count; i++){
+			if(names[i] != nullptr){
+				uart_print("\n\"");
+				uart_print_w(names[i]);
+				uart_print("\"");
+			}
+		}
+	}
+
+	if(names != nullptr){
+		for(size_t i = 0; i < name_count; i++){
+			if(names[i] != nullptr){
+				kfree(names[i]);
+			}
+		}
+		kfree(names);
+	}
+}
+
+void UBOOT_Term_mov(const wide_char_t* src, const wide_char_t* dst){
+	if(move(src, dst) != SUCCESS){
+		uart_print("mov: failed to move \"");
+		uart_print_w(src);
+		uart_print("\" to \"");
+		uart_print_w(dst);
+		uart_print("\"\n");
+	}else{
+		uart_print("\"");
+		uart_print_w(src);
+		uart_print("\" moved to \"");
+		uart_print_w(dst);
+		uart_print("\"\n");
+	}
+}
+
+void UBOOT_Term_cpy(const wide_char_t* src, const wide_char_t* dst){
+	if(copy(src, dst) != SUCCESS){
+		uart_print("mov: failed to copy \"");
+		uart_print_w(src);
+		uart_print("\" to \"");
+		uart_print_w(dst);
+		uart_print("\"\n");
+	}else{
+		uart_print("\"");
+		uart_print_w(src);
+		uart_print("\" copied to \"");
+		uart_print_w(dst);
+		uart_print("\"\n");
+	}
+}
+
+void UBOOT_Term_del(const wide_char_t* file_path){
+	if(delete(file_path) != SUCCESS){
+		uart_print("del: failed to delete \"");
+		uart_print_w(file_path);
+		uart_print("\"\n");
+	}else{
+		uart_print("\"");
+		uart_print_w(file_path);
+		uart_print("\" deleted\n");
+	}
+}
+
+void UBOOT_MAIN(bool fastboot){
+	// try to find a bootable üOS or wait in UBOOT terminal
+
+	bool terminal_mode = false;
+
+	char terinp[300];
+	if(!fastboot){
+		for(int i = 0; i < 10; i++){
+			uart_print("press \"u\" for UBOOT Terminal...\n");
+			if (uart_available())
+			{
+				uart_input(terinp, 300);
+				if(!strcmp(terinp, "u")){
+					uart_print("UBOOT Terminal selected!\n");
+					terminal_mode = true;
+					break;
+				}
+			}
+			delay_ms(1000);
+		}
+	}
+
+	if(terminal_mode){
+		while (true)
+		{
+			if (uart_available()){
+				uart_input(terinp, 300);
+
+				size_t arg_count = parse_read_count(terinp, ' ');
+
+				char arg0[255];
+				char arg1[255];
+				char arg2[255];
+
+				parse_read(arg0, terinp, ' ', 0);
+				if(arg_count > 1){
+					parse_read(arg1, terinp, ' ', 1);
+				}
+				if(arg_count > 2){
+					parse_read(arg2, terinp, ' ', 2);
+				}
+
+				if(!strcmp(arg0, "ymodem")){
+					if(arg_count != 1){
+						uart_print("ymodem, does not take a argument!\n");
+						continue;
+					}
+					uart_print("ymodem waiting, please start transfer!\n");
+					uint8_t res  = uart_ymodem_recv_file(600000);
+					if(res != 0){
+						uart_print("fart fart fart at ");
+						uart_print_dec(res);
+						uart_print("\n");
+					}
+				}else if(!strcmp(arg0, "retry")){
+					if(arg_count != 1){
+						uart_print("retry, does not take a argument!\n");
+						continue;
+					}
+					uart_print("retrying to boot...\n");
+					UBOOT_MAIN(true);
+				}else if(!strcmp(arg0, "lis")){
+					if(arg_count != 2){
+						uart_print("lis, takes one argument!\n");
+					}else{
+						UBOOT_Term_lis(arg1);
+					}
+				}else if(!strcmp(arg0, "lisp")){
+					if(arg_count != 2){
+						uart_print("lisp, takes one argument!\n");
+					}else{
+						wide_char_t dir_path[256];
+						char_to_utf16_buf(arg1, dir_path);
+						UBOOT_Term_lisp(dir_path);
+					}
+				}else if(!strcmp(arg0, "mov")){
+					if(arg_count != 3){
+						uart_print("mov, takes two arguments!\n");
+					}else{
+						wide_char_t src_path[256];
+						char_to_utf16_buf(arg1, src_path);
+						wide_char_t dst_path[256];
+						char_to_utf16_buf(arg2, dst_path);
+						UBOOT_Term_mov(src_path, dst_path);
+					}
+				}else if(!strcmp(arg0, "cpy")){
+					if(arg_count != 3){
+						uart_print("cpy, takes two arguments!\n");
+					}else{
+						wide_char_t src_path[256];
+						char_to_utf16_buf(arg1, src_path);
+						wide_char_t dst_path[256];
+						char_to_utf16_buf(arg2, dst_path);
+						UBOOT_Term_cpy(src_path, dst_path);
+					}
+				}else if(!strcmp(arg0, "del")){
+					if(arg_count != 2){
+						uart_print("del, takes one argument!\n");
+					}else{
+						wide_char_t file_path[256];
+						char_to_utf16_buf(arg1, file_path);
+						UBOOT_Term_del(file_path);
+					}
+				}
+			}
+		}
+		
+	}else{
+		uart_print("no boot available\n");
+	}
+
+}
+#endif
 
 void main()
 {
-	uart_init(UA_B115200);
+	uart_init(UA_B3000K);
 	led_init();
 	srand(0x330633);
 	init_hardware_rng();
@@ -110,16 +304,22 @@ void main()
 	emmc_init();
 
 	udbP("SD init...");
+	int sd_init_time_out = 50;
 	while (emmc_init_sd_card() != SUCCESS)
 	{
 		udbP("SD init failed! Retraying...");
+		sd_init_time_out--;
+		if(sd_init_time_out == 0){
+			break;
+		}
 	}
 	
-	if(true){
+	if(sd_init_time_out != 0){
 		udbP("SD init successful!");
 		uobject_ref emmc_storage_device = vfs_get_device_ref("/devices/storage/emmc0");
 		
-		
+		/* not used */
+		/*
 		if(format_sd_gpt_with_pre_partitions(emmc_storage_device) == SUCCESS){
 			uart_print("GPT partitions created!\n");
 
@@ -147,76 +347,32 @@ void main()
 		}else{
 			uart_print("GPT partition creation failed!\n");
 		}
-		
-	
+		*/
+
 		// detect & mount partitions
 		if(mount_all_partitions(emmc_storage_device) == 0){
 			udbP("No any mountable partition found!");
+
+			udbP("No boot partition available!");
+			udbP("dead end. standby...");
+			while (true){}
 		}
 
-		_vfs_debug_list_under_dir_("/mounts/");
+#ifdef CONFIG_UBOOT_PI4
+		UBOOT_MAIN(false);
 
-		udbP("creating test folders & files");
-
-		create_directory(u"/mounts/uBOOT/osurdum gio");
-		create_directory(u"/mounts/uBOOT/osurdum gio/bru");
-		create_file(u"/mounts/uBOOT/osurdum gio/bru/ğıÖlü dosya2231.şşş");
-		create_file(u"/mounts/uBOOT/osurdum gio/ğıÖlü dosya.şşş");
-
-		create_directory(u"/mounts/uBOOT/ĞĞĞÜğüĞÜĞ");
-		create_directory(u"/mounts/uBOOT/ĞĞĞÜğüĞÜĞ/osirik be AĞDAWEÜTX");
-		create_file(u"/mounts/uBOOT/ĞĞĞÜğüĞÜĞ/osur.ğxğ");
-		create_file(u"/mounts/uBOOT/ĞĞĞÜğüĞÜĞ/osirik be AĞDAWEÜTX/glulggulŞOŞGĞIÜ.OŞŞ");
-
-		create_file(u"/mounts/uBOOT/glulggulŞOŞGĞIÜ.OŞŞ");
-		
-		
-		wide_char_t** child_names = nullptr;
-		size_t child_count = 0;
-		if(get_dir_childs(u"/mounts/uBOOT/", &child_names, &child_count) == SUCCESS){
-			if(child_names != nullptr){
-				udbP("root dir ->");
-				for(int i = 0; i < child_count; i++){
-					if(child_names[i] != nullptr){
-						udbPs();
-						udbP_wSTR(child_names[i]);
-						udbPe();
-						kfree(child_names[i]);
-					}else{
-						udb();
-					}
-				}
-				kfree(child_names);
-			}
-		}
-
-		child_names = nullptr;
-		child_count = 0;
-		if(get_dir_childs(u"/mounts/uBOOT/osurdum gio/", &child_names, &child_count) == SUCCESS){
-			if(child_names != nullptr){
-				udbP("/osurdum gio/ ->");
-				for(int i = 0; i < child_count; i++){
-					if(child_names[i] != nullptr){
-						udbPs();
-						udbP_wSTR(child_names[i]);
-						udbPe();
-						kfree(child_names[i]);
-					}else{
-						udb();
-					}
-				}
-				kfree(child_names);
-			}
-		}
+		udbP("dead end. standby...");
+		while (true){}
+#endif
 
 	}else{
 		udbP("SD init failed!");
+
+		udbP("No boot device available!");
+		udbP("dead end. standby...");
+		while (true){}
 	}
 
-	udbP("dead end. standby...");
-	asm volatile("wfe");
-	udbP("should not reach here");
-	while (true);
 	
 	// mmu is off here
 

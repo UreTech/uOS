@@ -1,4 +1,5 @@
 #include <u_kernel/arch/arm/u_arm.h>
+#include <u_kernel/timer/u_timer.h>
 
 // active context owner (from u_thread.c)
 extern uint64_t current_thread;
@@ -30,6 +31,10 @@ void esr_exception_flag_names(uint64_t esr)
 	uint32_t il = (esr >> 25) & 0x1;
 
 	uint32_t iss = esr & 0x1FFFFFF;
+
+	uart_send(0x18);
+	uart_send(0x18);
+	delay_ms(200);
 
 	uart_print("ESR=0x");
 	uart_print_hex64(esr);

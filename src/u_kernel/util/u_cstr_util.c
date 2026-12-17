@@ -172,6 +172,18 @@ char *ulltohexa(uint64_t value, char *buf)
 	return buf;
 }
 
+uint64_t atoull(const char *buf){
+    uint64_t result = 0;
+
+    while (*buf >= '0' && *buf <= '9')
+    {
+        result = result * 10 + (uint64_t)(*buf - '0');
+        buf++;
+    }
+
+    return result;
+}
+
 char toupper(char ch)
 {
 	if (ch >= 'a' && ch <= 'z')
@@ -184,6 +196,12 @@ char toupper(char ch)
 char *strcpy(char *dst, const char *src)
 {
 	memcpy(dst, (void *)src, strlen(src, 10000) + 1);
+	return dst;
+}
+
+wide_char_t *wstrcpy(wide_char_t *dst, const wide_char_t *src)
+{
+	memcpy(dst, (void *)src, (wstrlen(src, 10000) + 1) * sizeof(wide_char_t));
 	return dst;
 }
 
@@ -225,6 +243,23 @@ char *append_strs(char **strs, size_t count)
 	buffer[totalSize] = '\0';
 
 	return buffer;
+}
+
+wide_char_t *append_wstrs_ex(wide_char_t* buf, wide_char_t **strs, size_t count){
+	size_t totalSize = 0;
+
+	for (int i = 0; i < count; i++)
+	{
+		size_t ss = wstrlen(strs[i], 1000);
+
+		memcpy(buf + totalSize, strs[i], ss * sizeof(wide_char_t));
+
+		totalSize += ss;
+	}
+	// for last \0
+	buf[totalSize] = '\0';
+
+	return buf;
 }
 
 void parse_read(char* output, const char* input, char seperator, size_t index)
@@ -326,8 +361,8 @@ void w_parse_read_multiple(wide_char_t* output,  const wide_char_t* input, wide_
             {
                 found++;
 
-                if (i == begin)
-                    continue;
+                if (start_index != 0 && i == begin)
+            		continue;
 
                 if (found == count)
                 {

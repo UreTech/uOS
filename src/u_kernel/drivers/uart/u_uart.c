@@ -52,6 +52,18 @@ void uart_init(unsigned long baud)
 		UART0_IBRD = 312;
 		UART0_FBRD = 32;
 	}
+	else if(baud == UA_B1000K){
+		UART0_IBRD = 3;
+		UART0_FBRD = 0;
+	}
+	else if(baud == UA_B2000K){
+		UART0_IBRD = 1;
+		UART0_FBRD = 32;
+	}
+	else if(baud == UA_B3000K){
+		UART0_IBRD = 1;
+		UART0_FBRD = 0;
+	}
 	else
 	{
 		// default 115200

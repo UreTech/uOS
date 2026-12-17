@@ -123,7 +123,7 @@ filesystem_call_info vfs_find_fsi_entry(const wide_char_t* path){
         
     }
 
-    udbP("VFS ERROR: FSI end pount not found:");
+    udbP("VFS ERROR: FSI end point not found:");
     udbPw(path);
     result.fsi_file = nullptr;
     result.call_path = nullptr;

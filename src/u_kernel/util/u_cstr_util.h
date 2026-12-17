@@ -12,8 +12,13 @@ char *ftoa(float val, int precision, char *buf);
 
 char *ulltohexa(uint64_t val, char *buf);
 
+uint64_t atoull(const char *buf);
+
 // !CAUTION! free the output buffer when its job is done
 char *append_strs(char **strs, size_t count);
+
+// !CAUTION! This is a very dangerous function be careful!
+wide_char_t *append_wstrs_ex(wide_char_t* buf, wide_char_t **strs, size_t count);
 
 void parse_read(char* output, const char* input, char seperator, size_t index);
 void w_parse_read(wide_char_t* output, const wide_char_t* input, wide_char_t seperator, size_t index);
@@ -28,6 +33,7 @@ char toupper(char ch);
 
 // be careful! can lock down the kernel!
 char *strcpy(char *dst, const char *src);
+wide_char_t *wstrcpy(wide_char_t *dst, const wide_char_t *src);
 
 // be careful! can lock down the kernel!
 int strcmp(const char *str0, const char *str1);

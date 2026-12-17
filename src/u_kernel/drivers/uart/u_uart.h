@@ -3,6 +3,9 @@
 
 #define UA_B9600 9600
 #define UA_B115200 115200
+#define UA_B1000K 1000000
+#define UA_B2000K 2000000
+#define UA_B3000K 3000000
 
 #define UA_RECV_TIMEOUT_MS 30
 
