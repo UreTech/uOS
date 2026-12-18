@@ -136,6 +136,18 @@ void UBOOT_Term_del(const wide_char_t* file_path){
 	}
 }
 
+void UBOOT_Term_mdr(const wide_char_t* dir_path){
+	if(create_directory(dir_path) != SUCCESS){
+		uart_print("mdr: failed to create directory \"");
+		uart_print_w(dir_path);
+		uart_print("\"\n");
+	}else{
+		uart_print("\"");
+		uart_print_w(dir_path);
+		uart_print("\" directory created\n");
+	}
+}
+
 void UBOOT_MAIN(bool fastboot){
 	// try to find a bootable üOS or wait in UBOOT terminal
 
@@ -239,6 +251,14 @@ void UBOOT_MAIN(bool fastboot){
 						char_to_utf16_buf(arg1, file_path);
 						UBOOT_Term_del(file_path);
 					}
+				}else if(!strcmp(arg0, "mdr")){
+					if(arg_count != 2){
+						uart_print("mdr, takes one argument!\n");
+					}else{
+						wide_char_t file_path[256];
+						char_to_utf16_buf(arg1, file_path);
+						UBOOT_Term_mdr(file_path);
+					}
 				}
 			}
 		}
@@ -332,11 +352,11 @@ void main()
 						}else{
 							uart_print(" Failed to create uBOOT FAT32 partition!\n");
 						}
-					}else if(!strcmp(parts[i].name, "uOS-UFS1")){
+					}else if(!strcmp(parts[i].name, "uOSUFS")){
 						if(create_fat32_partition(parts[i], emmc_storage_device) == SUCCESS){
-							uart_print("uOS-UFS1 FAT32 partition created!\n");
+							uart_print("uOSUFS FAT32 partition created!\n");
 						}else{
-							uart_print(" Failed to create uOS-UFS1 FAT32 partition!\n");
+							uart_print(" Failed to create uOSUFS FAT32 partition!\n");
 						}
 					}
 				}

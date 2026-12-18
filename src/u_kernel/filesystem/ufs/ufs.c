@@ -194,7 +194,7 @@ uos_result format_sd_gpt_with_pre_partitions(uobject_ref device_ref){
     not_allocated_lba_count -= ((SIZE_1M * 512) / 512);
 
     // UFS for uOS
-    char_to_utf16_buf("uOS-UFS1", (wide_char_t)block_of_entries[1].patrtition_name);
+    char_to_utf16_buf("uOSUFS", (wide_char_t*)block_of_entries[1].patrtition_name);
     block_of_entries[1].partition_type_guid[0] = UFS_GPT_GUID_LOW; // ufs
     block_of_entries[1].partition_type_guid[1] = UFS_GPT_GUID_HIGH; // ufs
     block_of_entries[1].unique_partition_guid[0] = hardware_rng64();
@@ -238,8 +238,6 @@ uos_result format_sd_gpt_with_pre_partitions(uobject_ref device_ref){
         }
         return UFS_FAIL;
     }
-
-    delay_ms(1500);
 
     gpt_header.partition_entry_array_crc32 = crc32_aarch64(buf, sizeof(GPT_PARTITION_ENTRY) * 128); // write crc32
 
