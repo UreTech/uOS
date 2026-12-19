@@ -17,7 +17,7 @@ uOS Kernel Version: U26Q3-AArch64-Urik4
 #include <u_kernel/drivers/emmc/u_emmc.h>
 
 #include <u_kernel/filesystem/vfs/vfs.h>
-#include <u_kernel/filesystem/ufs/ufs.h>
+#include <u_kernel/filesystem/gpt/gpt.h>
 #include <u_kernel/filesystem/fat/fat.h>
 
 #include <u_kernel/util/u_cstr_util.h>

@@ -2,7 +2,7 @@
 #define FAT_H
 
 #include <u_kernel/util/u_ctypes.h>
-#include <u_kernel/filesystem/ufs/ufs.h>
+#include <u_kernel/filesystem/gpt/gpt.h>
 #include <u_kernel/objects/uobject.h>
 
 // returns FAIL if head is not found
