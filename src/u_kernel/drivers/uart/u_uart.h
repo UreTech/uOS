@@ -11,14 +11,14 @@
 
 #define udb()                 \
 	uart_print("@");          \
-	uart_print(__FILE__);     \
+	uart_print(__FILE_NAME__);     \
 	uart_print(":");          \
 	uart_print_dec(__LINE__); \
 	uart_print("#[UDBridge]\n");
 
 #define udbP(msg)                 \
 	uart_print("@");          \
-	uart_print(__FILE__);     \
+	uart_print(__FILE_NAME__);     \
 	uart_print(":");          \
 	uart_print_dec(__LINE__); \
 	uart_print("#[UDBridge]: ");  \
@@ -27,7 +27,7 @@
 
 #define udbPw(msg)                 \
 	uart_print("@");          \
-	uart_print(__FILE__);     \
+	uart_print(__FILE_NAME__);     \
 	uart_print(":");          \
 	uart_print_dec(__LINE__); \
 	uart_print("#[UDBridge]: ");  \
@@ -36,7 +36,7 @@
 
 #define udbPs()                 \
 	uart_print("@");          \
-	uart_print(__FILE__);     \
+	uart_print(__FILE_NAME__);     \
 	uart_print(":");          \
 	uart_print_dec(__LINE__); \
 	uart_print("#[UDBridge]: ");
