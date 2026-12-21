@@ -44,5 +44,6 @@ typedef int uos_result;
 // util macro
 #define ONEBIT(offset) ((uint64_t)(1) << offset)
 #define MASK_LOW(offset) (((uint64_t)(1) << (offset + 1)) - 1)
+#define MASK(mask, offset) ((uint64_t)(mask) << offset)
 #define CLOCK_KHZ(clk_khz) (clk_khz * 1000ULL)
 #define CLOCK_MHZ(clk_mhz) (CLOCK_KHZ(clk_mhz) * 1000ULL)

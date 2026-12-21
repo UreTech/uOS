@@ -8,6 +8,7 @@
 #include <u_kernel/timer/u_timer.h>
 #include <u_kernel/objects/uobject.h>
 #include <u_kernel/filesystem/fat/fat.h>
+#include <u_kernel/filesystem/ufs/ufs.h>
 
 #pragma pack(push,1) // disable alignment (maybe dangerous?)
 typedef struct
@@ -550,10 +551,11 @@ uos_result get_partition_from_device(uobject_ref device_ref, partition_info* par
 uos_result try_mount_partition(uobject_ref device_ref, partition_info partition){
     // try to detect the type of the partition
 
-    // try FAT32
-    if(check_fat32_partition(partition, device_ref) == SUCCESS){
+    if(check_fat32_partition(partition, device_ref) == SUCCESS){ // try FAT32
         return mount_fat32_partition(partition, device_ref);
-    }// check UFS here...
+    }else if(check_uFS2_partition(partition, device_ref)){ // try uFS2
+        return mount_uFS2_partition(partition, device_ref);
+    }// i need to add a handler here to work with other dynamicly loaded fs drivers
     
     return FAIL;
 }

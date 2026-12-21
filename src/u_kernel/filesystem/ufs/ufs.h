@@ -12,5 +12,7 @@
 #include <u_kernel/objects/uobject.h>
 
 uos_result create_uFS2_partition(wide_char_t* volume_name, partition_info partition, uobject_ref storage_device);
+uos_result check_uFS2_partition(partition_info partition, uobject_ref storage_device);
+uos_result mount_uFS2_partition(partition_info partition, uobject_ref storage_device);
 
 #endif
